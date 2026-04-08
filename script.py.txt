@@ -1,0 +1,148 @@
+# ============================================
+# AI PDF PART NUMBER SEARCH WEB APP (STREAMLIT)
+# ============================================
+# Install:
+# pip install langchain openai chromadb pypdf tiktoken streamlit
+
+import os
+import re
+import streamlit as st
+from langchain.document_loaders import PyPDFLoader
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain.embeddings import OpenAIEmbeddings
+from langchain.vectorstores import Chroma
+from langchain.chat_models import ChatOpenAI
+from langchain.chains import RetrievalQA
+
+# ============================================
+# CONFIG
+# ============================================
+PDF_FOLDER = "./pdfs"
+DB_DIR = "./vector_db"
+OPENAI_API_KEY = "YOUR_API_KEY_HERE"
+
+os.environ["OPENAI_API_KEY"] = OPENAI_API_KEY
+
+# ============================================
+# HELPERS
+# ============================================
+
+def normalize_part_number(part):
+    return re.sub(r'[^A-Z0-9]', '', part.upper())
+
+# ============================================
+# LOAD + INDEX
+# ============================================
+
+def load_pdfs(folder_path):
+    documents = []
+
+    for file in os.listdir(folder_path):
+        if file.endswith(".pdf"):
+            path = os.path.join(folder_path, file)
+            loader = PyPDFLoader(path)
+            pages = loader.load()
+
+            for page in pages:
+                page.metadata["source"] = file
+                page.metadata["machine"] = file.replace(".pdf", "")
+
+            documents.extend(pages)
+
+    return documents
+
+
+def split_documents(documents):
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=1000,
+        chunk_overlap=150
+    )
+    return splitter.split_documents(documents)
+
+
+def get_vector_db():
+    embeddings = OpenAIEmbeddings()
+
+    if os.path.exists(DB_DIR):
+        return Chroma(persist_directory=DB_DIR, embedding_function=embeddings)
+
+    docs = load_pdfs(PDF_FOLDER)
+    chunks = split_documents(docs)
+
+    db = Chroma.from_documents(
+        chunks,
+        embedding=embeddings,
+        persist_directory=DB_DIR
+    )
+
+    db.persist()
+    return db
+
+# ============================================
+# SEARCH
+# ============================================
+
+def search_part(db, qa_chain, part_number):
+    norm_part = normalize_part_number(part_number)
+
+    ai_result = qa_chain.run(f"Zoek onderdeelnummer {part_number} en bijbehorende machine")
+
+    docs = db.similarity_search(part_number, k=20)
+
+    exact_matches = []
+
+    for doc in docs:
+        norm_text = normalize_part_number(doc.page_content)
+        if norm_part in norm_text:
+            exact_matches.append(doc)
+
+    return ai_result, exact_matches
+
+# ============================================
+# STREAMLIT UI
+# ============================================
+
+st.set_page_config(page_title="PDF Part Finder", layout="wide")
+
+st.title("🔍 AI Onderdeel Zoeker")
+st.write("Zoek in al je PDF manuals en parts lists")
+
+@st.cache_resource
+def init_system():
+    db = get_vector_db()
+    retriever = db.as_retriever(search_kwargs={"k": 15})
+    llm = ChatOpenAI(temperature=0)
+
+    qa = RetrievalQA.from_chain_type(
+        llm=llm,
+        retriever=retriever
+    )
+
+    return db, qa
+
+
+db, qa_chain = init_system()
+
+part_number = st.text_input("Voer onderdeelnummer in:")
+
+if st.button("Zoeken"):
+    if part_number:
+        with st.spinner("Zoeken in documenten..."):
+            ai_result, matches = search_part(db, qa_chain, part_number)
+
+        st.subheader("🧠 AI Resultaat")
+        st.write(ai_result)
+
+        st.subheader("📄 Exacte Matches")
+
+        if not matches:
+            st.warning("Geen exacte matches gevonden")
+        else:
+            for doc in matches:
+                with st.expander(f"Machine: {doc.metadata.get('machine')} | Pagina: {doc.metadata.get('page')}"):
+                    st.write(doc.page_content)
+
+# ============================================
+# RUN:
+# streamlit run script.py
+# ============================================
